@@ -1,0 +1,17 @@
+# 构建产物与本地环境（不入库）
+*.pack
+*.zip
+*.7z
+*.tar.zst
+*.pdb
+schema_*.ron
+archive/
+dist/
+__pycache__/
+*.pyc
+*.log
+@NoDefection_log.txt
+
+# 本地路径与工具
+rpfm_win.zip
+rpfm_v4.zip
