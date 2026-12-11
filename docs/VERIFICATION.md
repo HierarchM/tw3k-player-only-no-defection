@@ -1,40 +1,69 @@
 # 验证记录
 
-环境：Windows / Python 3.13 / RPFM v5.3.4 (`rpfm_server`) / luaparser
+环境：Windows / Python 3.13 / RPFM v5.3.4（`rpfm_server`）/ luaparser
+工具资料来源：`tw-modding/modder_resources`（3K 官方 Kailua 脚本定义）
 
-## 1. Lua 语法
+## 1. v1 被推翻的证据（关键）
 
-| 工具 | 结果 |
-|---|---|
-| luaparser（`ast.parse`） | `LUA SYNTAX OK` |
-| RPFM diagnostics（语法级） | 无 Lua 相关报告 |
+v1 的脚本调用了三个 API：
 
-## 2. pack 结构与内容（RPFM 实测，非自检）
+```lua
+cm:faction_apply_character_loyalty_change(...)
+cm:apply_character_loyalty_change(...)
+cm:modify_character_personal_loyalty_factor(...)
+```
 
-| 检查项 | 方法 | 结果 |
+用两条独立证据判定它们**在 3K 中不存在**：
+
+| 检查 | 方法 | 结果 |
 |---|---|---|
-| 能否打开 | `pack.open` | 成功 |
-| pack 类型 | `pack.open` 返回 `pack_type` | `Mod` |
-| 文件数 | `pack.open` 返回 `file_count` | `2` |
-| 3K schema | `session.set_game {game:"three_kingdoms"}` | `schema_loaded: true` |
-| 自动诊断 | `diagnostics.run` + `diagnostics.list` | `total=1`，唯一一条为 `DependenciesCacheNotGenerated`（未加载原版依赖缓存，环境类，与 MOD 无关） |
-| 文件清单 | `files.list` | 两份 lua 均列出，`file_type = Text` |
-| 内容完整性 | `files.extract` 后与源文件比对 | **MD5 完全一致**（2370 字节，`299fa2dcc30f7ba3...`） |
+| 官方脚本是否调用过 | 在 `data.pack`（6.15 GB，游戏全部脚本明文存放）全文搜索 | 三个名字 **0 命中** |
+| 官方 API 定义是否存在 | 3K `scripting_docs/kailua/ca_types.lua` 中 `MODIFY_CHARACTER_SCRIPT_INTERFACE` 的全部 `assume` 声明 | 只有 `add_loyalty_effect`，无上述三者 |
+| 对照项是否可被搜到 | 同样在 `data.pack` 搜 `add_loyalty_effect` | **6 命中**（证明该搜索方法有效，0 命中不是方法失效） |
 
-## 3. 修复过的真实缺陷
+结论：v1 的三层 `pcall` 兜底全部落空且不报错，**MOD 静默无效**。这是 v1 交付时未闭环的风险，现已确认并修正。
 
-手工构建的 pack 曾使用 `pack_type = 4`，RPFM 打开时报：
+## 2. 找出真实 API 与数值
+
+| 项 | 结果 |
+|---|---|
+| 真实接口 | `cm:modify_character(char):add_loyalty_effect("key")` |
+| 参数语义 | 传的是 `loyalty_effects` 表的 **`key` 列**（官方脚本传 `civil_war_event` / `recently_promoted` / `presented_gift`，均能在 key 列找到） |
+| 数值来源 | 官方 `loyalty_effects` 表共 68 行，列 `applies_to_ai / factor / key / value / duration` |
+| 例 | `civil_war_event` = -250 / 2 回合；`presented_gift` = +40 / 10；`past_experience_fondness` = +15 / 近永久 |
+| 上限规则 | `loyalty_factors` 表 96 行，列 `key / maximum_value / minimum_value / ignore_reset`；绝大多数为 `ignore_reset=False`（每回合清零） |
+
+读取方式为 RPFM 的 `table.rows`（`source: {pack: database.pack}`），非手工解析二进制。
+
+## 3. v2 构建后的验证（RPFM 实测）
+
+| 检查项 | 结果 |
+|---|---|
+| pack 打开 | 成功，`pack_type=Mod`，`file_count=4` |
+| 文件清单 | 两张 DB 表 + 两份脚本，类型分别 `DB` / `Text` |
+| 因素表读回 | `['no_defect_player_lock', 200, 0, True, '']` —— 上限 200、不重置 ✓ |
+| 效果表读回 | `[False, 'no_defect_player_lock', 'no_defect_player_lock', 200, -1]` —— `applies_to_ai=False`、value 200、duration -1 ✓ |
+| 行数变化 | factors 96 → 97，effects 68 → 69（各仅 +1 行，其余与官方一致） |
+| Lua 语法 | `luaparser` 解析通过；RPFM 语法级检查无相关报告 |
+| 内容完整性 | pack 内脚本 `files.extract` 后与源文件 **MD5 一致** |
+| 自动诊断 | `total=1`，唯一一条 `DependenciesCacheNotGenerated`（环境类，与 MOD 无关） |
+| 冲突检查 | 现存第三方 MOD `@大圣江南_修复v35.pack` 的 856 个文件中，**0 个**涉及 `loyalty` / `defection` 表 → 不会覆盖 |
+
+## 4. 历史缺陷与修复（保留记录）
+
+手工构建 pack 时曾用 `pack_type=4`，RPFM 报：
 
 ```
 This file's reported size is '4877' bytes, but we expected it to be '2502' bytes.
 ```
 
-根因：RPFM 的 pack_type 枚举为 `Boot=0 / Release=1 / Patch=2 / Mod=3 / Movie=4`。写 4 会被按 **Movie** 解析，索引结构假设不同 → 尺寸校验失败。
+根因：枚举为 `Boot=0 / Release=1 / Patch=2 / Mod=3 / Movie=4`，写 4 会被按 **Movie** 解析，索引假设不同。
+修复：改用 RPFM 直接生成（`pack_type=Mod`）。**此类缺陷无法靠自定义解析器自检发现，只能由真实工具暴露。**
 
-修复：改用 RPFM 直接生成（`pack_type=Mod`，枚举值 3）。**这类缺陷无法靠自定义解析器自检发现，只能由真实工具暴露。**
+## 5. 未完成 / 待确认
 
-## 4. 未完成 / 待确认
-
-1. **游戏内运行验证**：需进游戏读档过一回合，检查游戏根目录 `@NoDefection_log.txt` 是否生成。
-2. **API 存在性**：`cm:faction_apply_character_loyalty_change` 在 3K 本体是否完整支持，未经实测（脚本有三层兜底）。
-3. **招揽路径**：外交界面的 bribe 是否独立于忠诚阈值，未验证。
+1. **游戏内运行验证**：需进游戏读档过一回合，检查游戏根目录 `@NoDefection_log.txt`。
+   日志中 `loyalty=[...]` 为真实读数，可直接判断效果是否生效。
+2. **忠诚显示上限**：效果给 200，但引擎可能把显示值封顶在常数（如 100）。这不影响「不叛变」的判定，
+   但意味着无法从 UI 数值区分「刚好满」与「远超上限」。
+3. **招揽路径**：外交界面 bribe 是否独立于忠诚，未验证。

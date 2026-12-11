@@ -109,6 +109,35 @@ async def verify(rpfm_dir, pack, expect_lua):
                 if lvl == "error" and it.get("report_type") != "DependenciesCacheNotGenerated":
                     ok = False
 
+            # 校验两张表里的自定义行是否成立
+            for table_path, expect in (
+                ("db/loyalty_factors_tables/data__",
+                 {"key": "no_defect_player_lock", "maximum_value": 200,
+                  "minimum_value": 0, "ignore_reset": True}),
+                ("db/loyalty_effects_tables/data__",
+                 {"key": "no_defect_player_lock", "factor": "no_defect_player_lock",
+                  "value": 200, "applies_to_ai": False}),
+            ):
+                tr = await c.call("table.rows", {
+                    "file": {"source": {"pack": key}, "path": table_path},
+                    "filters": [{"column": "key", "op": "equals", "value": "no_defect_player_lock"}],
+                    "limit": 5,
+                })
+                trr = tr.get("result") or {}
+                rows = trr.get("rows") or []
+                cols = trr.get("columns") or []
+                if not rows:
+                    print(f"[table] {table_path}: 找不到自定义行")
+                    ok = False
+                    continue
+                vals = dict(zip(cols, rows[0].get("values", [])))
+                bad = {k: (vals.get(k), v) for k, v in expect.items() if str(vals.get(k)) != str(v)}
+                print(f"[table] {table_path}: {'OK' if not bad else '不符 ' + str(bad)}")
+                for k, v in expect.items():
+                    print(f"          {k} = {vals.get(k)}  (期望 {v})")
+                if bad:
+                    ok = False
+
             if expect_lua and os.path.exists(expect_lua):
                 outdir = tempfile.mkdtemp()
                 src_path = files[0]["path"] if files else None

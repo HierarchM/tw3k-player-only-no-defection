@@ -4,76 +4,115 @@
 
 > 我方派系内的武将永不叛变；**仅我方**，敌方不受影响。
 
-"仅我方"是硬约束。它决定了实现层级。
+「仅我方」是硬约束，它决定了实现层级。
 
-## 为什么数据表方案不可行
+## 一、被排除的路径：直接改叛变阈值表
 
-### 证据：表结构
-
-从 `database.pack` 解出的两张叛变阈值表（经 RPFM schema 确认字段）：
+从 `database.pack` 解出两张叛变阈值表（字段经 RPFM schema 确认）：
 
 | 表 | 字段 |
 |---|---|
 | `campaign_group_character_defection_loyalty_thresholds` | `campaign_group`, `spouse_loyalty_threshold_value`, `main_loyalty_threshold_value`, `child_loyalty_threshold_value`, `main_loyalty_low_warning_threshold`, `governor_retire_loyalty_threshold` |
 | `campaign_group_civil_war_defection_loyalty_thresholds` | `campaign_group`, `loyalty_threshold_value`, `spy_loyalty_threshold_value`, `spy_public_order_threshold_value`, `public_order_threshold_value` |
 
-主键是 `campaign_group`（如 `3k_main_campaign_group`），**没有任何 player/AI 或 faction 限定字段**。因此改表 = 改全局。
+主键是 `campaign_group`（如 `3k_main_campaign_group`），**没有任何 player / AI / faction 限定字段**。
+改表等于改全局：敌方也永不叛变，玩家再也挖不到人。与需求冲突，排除。
 
-### 另一个被排除的路径
+## 二、失败的尝试：凭其他作品的 API 名推测
 
-`character_loyalty_difficulty_factor_modifiers` 看似是"玩家难度专属"通道，但实测其 `value` 是 **F32 乘数 1.0**（并非 I32 阈值），与 RPFM schema version 5 的描述不一致，语义不可靠，放弃。
-
-## 选定方案：Lua 脚本 + 玩家派系限定
-
-### 为什么可行
-
-脚本层能拿到 `cm:get_local_faction()`，这是唯一能在运行时区分"玩家 / AI"的入口。
-
-### 三层 API 兜底
-
-不同 Total War 作品（Troy / WH2 / 3K）的忠诚度脚本接口命名不完全一致，因此依次尝试三种写法，全部 `pcall` 包裹：
-
-| 优先级 | API | 来源 |
-|---|---|---|
-| 1 | `cm:faction_apply_character_loyalty_change(faction_key, trait_key, change, threshold)` | Troy 官方脚本文档；`trait_key=""` 表示该派系全体 |
-| 2 | `cm:apply_character_loyalty_change(cqi, change, threshold)` | Troy 官方脚本文档 |
-| 3 | `cm:modify_character_personal_loyalty_factor("character_cqi:<cqi>", change)` | WH2 风格接口；3K 社区 MOD 使用 `cm:modify_character(cqi):add_loyalty_effect(key)` 同族 |
-
-**设计取舍**：三层是串行尝试而非"命中即返回"——因为 `pcall` 返回 true 只代表调用没抛错，不代表游戏真的生效（例如参数签名兼容但内部被忽略）。全部执行的成本极低且幂等，收益是命中率最大化。
-
-### 幂等性
-
-每次 `+100` 且 `threshold=100` 封顶。重复施加不会累积异常，忠诚始终停在 100，不会出现溢出或 UI 异常。
-
-### 触发时机
-
-- `cm:add_first_tick_callback` —— 进入战役立即执行一次（此时玩家派系已就绪）
-- `FactionTurnEnd` 监听 —— 每回合维持
-- `CharacterCreated` 监听 —— 新武将加入时立即补上
-
-三个时机覆盖"开局 / 持续 / 新加入"，避免武将因某一回合漏施加而掉到阈值下。
-
-### 限定逻辑
-
-所有监听器的判定函数都先比较派系名：
+第一版（v1）假设 3K 存在与 Troy / Warhammer 同族的接口：
 
 ```lua
-local f = cm:get_local_faction()
-return f ~= nil and ctx:faction():name() == f:name()
+cm:faction_apply_character_loyalty_change(faction_key, "", 100, 100)
+cm:apply_character_loyalty_change(cqi, 100, 100)
+cm:modify_character_personal_loyalty_factor("character_cqi:" .. cqi, 100)
 ```
 
-不匹配直接返回 false，监听器不触发 —— 对 AI 派系零写入。
+三层 `pcall` 看起来「稳健」，实际是把不确定性藏了起来：`pcall` 只能捕获调用抛错，
+捕获不到「函数根本不存在」之外的语义问题，而这三者在 3K 里连符号都没有。
+最终表现为**脚本正常运行、MOD 完全无效**。
 
-## pack 构建
+判定依据（两条独立证据，见 `VERIFICATION.md`）：
 
-用 **RPFM v5.3.4 server** 生成（而非手工拼二进制），关键点：
+1. 在 6.15 GB 的 `data.pack`（游戏全部脚本明文存放）中搜索，三个名字 **0 命中**；
+   同法搜 `add_loyalty_effect` 得 **6 命中**，证明搜索方法本身有效。
+2. 3K 官方 Kailua 定义中 `MODIFY_CHARACTER_SCRIPT_INTERFACE` 的完整方法列表里没有这三者。
 
-- `pack_type` 必须是 **`Mod`（枚举值 3）**。手工误用 4（= `Movie`）会导致 RPFM 按 Movie 格式解析索引并报 `reported size ≠ expected` —— 这类错误自检发现不了。
-- RPFM 保存时会自动附加 3 个 `.rpfm_reserved` 元数据文件（notes / dependencies / file_notes），属正常，游戏忽略。
-- 脚本同时放两份路径，兼容不同加载约定：
-  - `script\_lib\mod\` —— 游戏自带示例脚本 `test_script_here.lua` 所在目录（官方证据）
-  - `script\campaign\mod\` —— 社区文档约定
+**教训：跨作品推断 API 名是高危操作；`pcall` 掩盖失败比报错更危险。**
 
-## 可观测性设计
+## 三、真实约束
 
-脚本会向游戏根目录写 `@NoDefection_log.txt`（`ModLog` + `io.open` 双通道）。目的是让"脚本是否真的在跑"可被外部判定，而不是靠猜。这是区分「代码写完」与「功能生效」的唯一可靠手段。
+3K 与忠诚相关的脚本接口只有两个：
+
+```lua
+--# assume QUERY_CHARACTER_SCRIPT_INTERFACE.loyalty: method() --> number
+--# assume MODIFY_CHARACTER_SCRIPT_INTERFACE.add_loyalty_effect: method(String loyalty_effect)
+```
+
+能读、能「施加一个具名效果」，**不能直接写数值**。所以强度必须落在数据表里。
+
+## 四、v2 设计
+
+### 双表各加一行
+
+| 表 | 追加行 | 作用 |
+|---|---|---|
+| `loyalty_factors` | `key=no_defect_player_lock`, `maximum_value=200`, `minimum_value=0`, `ignore_reset=True` | 定义这个忠诚因素的存在与上限 |
+| `loyalty_effects` | `key=no_defect_player_lock`, `factor=no_defect_player_lock`, `value=200`, `duration=-1`, `applies_to_ai=False` | 定义「施加该效果时，对上述 factor 加 200，永不失效，且对 AI 无效」 |
+
+### 为什么必须新增，而不是复用现成效果
+
+现成的高正值效果看似够用，例如 `presented_gift`（+40）或 `past_experience_fondness`（+15，duration 近永久）。
+但它们对应的 factor 都是 `ignore_reset=False`，即**每回合清零**。这意味着：
+
+- 依赖它们需要每回合重新施加，且实际数值只在「施加 → 回合结算」窗口内有效；
+- 一旦某回合施加时机晚于叛变判定，就会失效；
+- 靠反复调用多个效果硬堆，会在武将面板留下一串「最近获赠礼物」「最近被提拔」之类的假记录。
+
+`ignore_reset=True` 让效果一次施加后长期驻留，这是「永不叛变」成立的结构性前提，不是调参问题。
+
+### 为什么 `applies_to_ai=False`
+
+这是双保险。脚本本身已把作用对象限定为 `cm:get_local_faction()`，AI 派系根本不会被调用到。
+再加这一位，意味着即使将来有别的机制把该效果施加到 AI 武将身上，引擎也会忽略它。
+
+### 脚本侧
+
+```lua
+local chars = cm:model():world():faction_by_key(player_faction_key):character_list()
+for i = 0, chars:num_items() - 1 do
+    cm:modify_character(chars:item_at(i)):add_loyalty_effect("no_defect_player_lock")
+end
+```
+
+- `chars:item_at(i)` 返回的对象正是 `cm:modify_character()` 接受的入参，与官方脚本 `trigger_civil_war_in_faction` 的写法一致
+- 三重触发覆盖「开局 / 每回合 / 新武将加入」
+- 幂等：效果不叠加，重复施加只是维持
+
+### 观测设计
+
+脚本用 `QUERY_CHARACTER.loyalty()` 读出每个武将的真实忠诚，写进日志：
+
+```
+apply(turn_end) faction=3k_main_faction_liu_bei applied=9 failed=0 loyalty=[100,100,87,...]
+```
+
+这条日志的价值：既证明脚本在跑，又能直接看到数值是否被抬高。**这是区分「代码写完」与「功能生效」的唯一可靠手段。**
+
+## 五、pack 构建
+
+用 RPFM v5.3.4 server 生成（非手工拼二进制）：
+
+1. 从官方 `database.pack` 提取两张表原始副本（保证 96 / 68 行的其余内容与官方逐字节一致）
+2. 新建 `pack_type=Mod`（枚举 3；误用 4 会被按 Movie 解析而报尺寸不符）
+3. 加入表副本与两份脚本
+4. `table.edit` 各 insert 一行
+5. `pack.save`
+
+RPFM 保存时会附加 3 个 `.rpfm_reserved` 元数据文件（notes / dependencies / file_notes），游戏忽略。
+
+## 六、风险与边界
+
+1. **整表覆盖**：MOD 携带两张表的完整副本。若其他 MOD 也改这两张表，按加载顺序互相覆盖（已确认现存 `@大圣江南` 不涉及）。
+2. **显示上限**：效果给 200，引擎可能把显示值封顶在常数。不影响判定，但无法从 UI 区分「刚好满」与「远超上限」。
+3. **覆盖范围**：作用于忠诚过低导致的叛变与内战叛变；外交招揽（bribe）是独立路径。
