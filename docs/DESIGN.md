@@ -99,7 +99,51 @@ apply(turn_end) faction=3k_main_faction_liu_bei applied=9 failed=0 loyalty=[100,
 
 这条日志的价值：既证明脚本在跑，又能直接看到数值是否被抬高。**这是区分「代码写完」与「功能生效」的唯一可靠手段。**
 
-## 五、pack 构建
+## 五、加载机制（v3 修正）
+
+### 实测：v2 装进游戏后毫无反应
+
+v2 部署后实际进游戏打了一局（有存档记录），游戏根目录**没有**生成任何日志文件。
+说明脚本连第一行都没执行 —— 不是 API 出错，而是**根本没被调用**。
+
+### 根因：加载器只执行「与文件同名的函数」
+
+游戏自带 `script/_lib/lib_mod_loader.lua` 里的原文：
+
+```lua
+core:load_mods(
+    "/script/_lib/mod/",            -- general script library mods
+    "/script/campaign/mod/",        -- root campaign folder
+    "/script/campaign/" .. CampaignName .. "/mod/"   -- campaign-specific
+);
+```
+
+注释写得很明确：
+
+> The following scripting loads all scripts within a "mod" folder of each campaign and then executes
+> **a function of the same name as the file** (if one such function is declared)
+> Example: `cool_mod.lua` would be loaded and then any function by the name of `cool_mod` will be run
+
+也就是说：
+
+- 路径对了（`script/_lib/mod/` 与 `script/campaign/mod/` 都在加载列表里）
+- 但**只写顶层代码不够**，必须在文件里定义一个与文件名同名的函数
+- 缺少该函数时，文件被读入却从不执行，**且不产生任何错误或警告**
+
+v2 的脚本只有顶层 `cm:add_first_tick_callback(...)`，没有 `no_defection_player_only()` 函数 → 静默不执行。
+
+v3 的修正：把入口逻辑包进 `function no_defection_player_only()`。
+
+### 加载时序
+
+| 时机 | 动作 |
+|---|---|
+| `NewSession` | `core:load_mods(...)` 编译所有 mod 脚本 |
+| `FirstTickAfterWorldCreated` | `core:execute_mods(context)` 调用同名函数 |
+
+所以在入口函数里执行首次施加 + 注册监听器即可；额外补一个 `add_first_tick_callback` 作为二次保险。
+
+## 六、pack 构建
 
 用 RPFM v5.3.4 server 生成（非手工拼二进制）：
 
@@ -111,7 +155,7 @@ apply(turn_end) faction=3k_main_faction_liu_bei applied=9 failed=0 loyalty=[100,
 
 RPFM 保存时会附加 3 个 `.rpfm_reserved` 元数据文件（notes / dependencies / file_notes），游戏忽略。
 
-## 六、风险与边界
+## 七、风险与边界
 
 1. **整表覆盖**：MOD 携带两张表的完整副本。若其他 MOD 也改这两张表，按加载顺序互相覆盖（已确认现存 `@大圣江南` 不涉及）。
 2. **显示上限**：效果给 200，引擎可能把显示值封顶在常数。不影响判定，但无法从 UI 区分「刚好满」与「远超上限」。

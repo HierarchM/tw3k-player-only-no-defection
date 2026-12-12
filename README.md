@@ -49,6 +49,18 @@ end
 三重触发：进入战役（`add_first_tick_callback`）、每回合（`FactionTurnEnd`）、新武将加入（`CharacterCreated`）。
 重复施加是幂等的——效果不叠加，只是持续维持在 200（受 factor 上限约束）。
 
+### 脚本必须有一个与文件同名的函数
+
+3K 的 mod 加载器（`script/_lib/lib_mod_loader.lua`）只在「文件里存在与文件同名的函数」时才执行该 mod：
+
+```lua
+core:load_mods("/script/_lib/mod/", "/script/campaign/mod/", "/script/campaign/" .. CampaignName .. "/mod/");
+```
+
+因此 `no_defection_player_only.lua` 必须定义 `function no_defection_player_only()`，
+入口逻辑写在这个函数里。**没有这个函数，文件会被读入但从不执行**，且不会产生任何报错。
+
+
 ## 构建
 
 仓库只托管源码与工具，不托管二进制 pack。先本地构建：

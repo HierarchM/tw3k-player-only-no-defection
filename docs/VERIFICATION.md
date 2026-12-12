@@ -60,10 +60,58 @@ This file's reported size is '4877' bytes, but we expected it to be '2502' bytes
 根因：枚举为 `Boot=0 / Release=1 / Patch=2 / Mod=3 / Movie=4`，写 4 会被按 **Movie** 解析，索引假设不同。
 修复：改用 RPFM 直接生成（`pack_type=Mod`）。**此类缺陷无法靠自定义解析器自检发现，只能由真实工具暴露。**
 
-## 5. 未完成 / 待确认
+## 5. 首次游戏内实测：脚本未执行（v2 → v3 的根因）
 
-1. **游戏内运行验证**：需进游戏读档过一回合，检查游戏根目录 `@NoDefection_log.txt`。
+v2 部署后，实际进游戏打了一局（游戏 `mp_log.txt` 有战役存档写入记录，时间覆盖整段游玩）。
+
+| 检查项 | 结果 |
+|---|---|
+| 游戏是否真的运行了战役 | `mp_log.txt` 中有 auto-save 写入记录 |
+| 游戏根目录 `@NoDefection_log.txt` | **不存在** |
+| 游戏日志中的 lua / script 记录 | 无（TW 日志不记录 lua 加载情况，无法从这里排查） |
+| 结论 | 脚本连第一行都没跑，不是 API 报错 |
+
+### 根因
+
+游戏自带 `script/_lib/lib_mod_loader.lua`（经 RPFM 从 `data.pack` 提取，4622 字节）明确规则：
+
+```lua
+core:load_mods("/script/_lib/mod/", "/script/campaign/mod/", "/script/campaign/" .. CampaignName .. "/mod/");
+```
+
+> "loads all scripts within a mod folder ... and then executes **a function of the same name as the file**"
+
+- 路径本身正确（两个目录都在加载列表内）
+- 但脚本必须在文件里定义**与文件名同名的函数**，否则文件被读入却不执行
+- 缺少该函数时**不报错、不警告**，是纯静默失败
+
+v2 的脚本只有顶层 `cm:add_first_tick_callback(...)`，没有 `no_defection_player_only()` → 因此完全没执行。
+
+### 修正（v3）
+
+入口逻辑包进 `function no_defection_player_only()`，并在函数内：
+1. 立即施加一次效果
+2. 注册 `FactionTurnEnd` / `CharacterCreated` 监听
+3. 追加 `cm:add_first_tick_callback` 二次保险
+
+v3 构建与静态验证结果：
+
+| 检查项 | 结果 |
+|---|---|
+| `luaparser` 语法 | 通过（3823 字节） |
+| pack 打开 | `pack_type=Mod`，`file_count=4` |
+| 因素表读回 | `['no_defect_player_lock', 200, 0, True, '']` ✓ |
+| 效果表读回 | `[False, 'no_defect_player_lock', ..., 200, -1]` ✓ |
+| 诊断 | `total=1`，仅环境提示 |
+| 脚本内容 | MD5 一致 |
+| 构建脚本 | 直接用交付的 `tools/build_pack_rpfm.py` 跑通（16158 字节） |
+| 部署 | 构建产物与游戏目录文件字节一致，MD5 `cc9e3c031cccff18` |
+
+## 6. 未完成 / 待确认
+
+1. **游戏内运行验证（v3）**：需再进游戏读档过一回合，检查 `@NoDefection_log.txt`。
    日志中 `loyalty=[...]` 为真实读数，可直接判断效果是否生效。
 2. **忠诚显示上限**：效果给 200，但引擎可能把显示值封顶在常数（如 100）。这不影响「不叛变」的判定，
    但意味着无法从 UI 数值区分「刚好满」与「远超上限」。
 3. **招揽路径**：外交界面 bribe 是否独立于忠诚，未验证。
+

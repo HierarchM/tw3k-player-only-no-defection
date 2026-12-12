@@ -1,16 +1,18 @@
--- NoDefection_PlayerOnly  (v2)
+-- NoDefection_PlayerOnly  (v3)
 -- 仅对【玩家派系】武将施加自定义忠诚效果，使其永不叛变；敌方/AI 完全不受影响。
 --
--- v2 相对 v1 的根本修正：
---   v1 使用的 cm:faction_apply_character_loyalty_change / apply_character_loyalty_change /
---   modify_character_personal_loyalty_factor 在 3K 中并不存在（官方 Kailua 定义里只有
---   QUERY_CHARACTER.loyalty() 与 MODIFY_CHARACTER.add_loyalty_effect）。
---   v2 改用官方真实接口 add_loyalty_effect，并配合本 pack 内新增的
---   loyalty factor / loyalty effect "no_defect_player_lock"（+200，不随回合重置，applies_to_ai=false）。
+-- 为什么有 no_defection_player_only() 这个函数：
+--   3K 的官方 mod 加载器 script/_lib/lib_mod_loader.lua 规定，mod 脚本被 load 后
+--   只会执行「与文件同名的函数」。文件名 no_defection_player_only.lua
+--   对应函数 no_defection_player_only()。没有这个函数，文件虽然被读入但不会执行。
+--
+-- 忠诚接口：3K 只有 QUERY_CHARACTER.loyalty() 与 MODIFY_CHARACTER.add_loyalty_effect(String)。
+--   数值由 DB 决定，所以本 pack 内的 loyalty_factors / loyalty_effects 各增加了一行
+--   no_defect_player_lock（max 200，ignore_reset=True，applies_to_ai=False）。
 
-local TAG      = "[NoDefection] "
-local LOGFILE  = "@NoDefection_log.txt"
-local EFFECT   = "no_defect_player_lock"
+local TAG     = "[NoDefection] "
+local LOGFILE = "@NoDefection_log.txt"
+local EFFECT  = "no_defect_player_lock"
 
 local function log(m)
     local line = TAG .. tostring(m) .. "\n"
@@ -27,7 +29,7 @@ local function player_faction()
     return nil
 end
 
--- 对玩家派系每个武将施加忠诚效果；顺带读出当前忠诚用于外部验证
+-- 对玩家派系每个武将施加忠诚效果；顺带读出当前忠诚，用于外部验证
 local function apply(reason)
     local f = player_faction()
     if not f then
@@ -60,9 +62,11 @@ local function apply(reason)
         " loyalty=[" .. table.concat(sample, ",") .. "]")
 end
 
-cm:add_first_tick_callback(function()
-    log("script loaded (v2, effect=" .. EFFECT .. ")")
-    apply("first_tick")
+-- 与文件名同名的入口函数，由 core:execute_mods 调用
+function no_defection_player_only()
+    log("entry function called (v3, effect=" .. EFFECT .. ")")
+
+    apply("mod_init")
 
     pcall(function()
         core:add_listener("NoDefection_TurnEnd", "FactionTurnEnd",
@@ -71,6 +75,7 @@ cm:add_first_tick_callback(function()
                 return f ~= nil and ctx:faction():name() == f:name()
             end,
             function(ctx) apply("turn_end") end, true)
+        log("listener FactionTurnEnd registered")
     end)
 
     pcall(function()
@@ -82,5 +87,11 @@ cm:add_first_tick_callback(function()
                 return ok and cf == f:name()
             end,
             function(ctx) apply("char_created") end, true)
+        log("listener CharacterCreated registered")
     end)
-end)
+
+    -- 有些情况下 execute_mods 早于 first tick，补一个 first tick 二次保险
+    pcall(function()
+        cm:add_first_tick_callback(function() apply("first_tick") end)
+    end)
+end
